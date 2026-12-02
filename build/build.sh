@@ -7,11 +7,6 @@ docker_img=optools
 docker_tag=3.0
 docker_base=ubuntu:jammy-20240911.1
 
-arch=$(uname -m)
-if [[ $arch == "aarch64" ]] || [[ $arch == "arm64" ]];then
-    docker_tag=${docker_tag}-arm
-fi
-
 ## 代理
 if [ $http_proxy ];then
     echo "export http_proxy=${http_proxy}" >> IDR-env
