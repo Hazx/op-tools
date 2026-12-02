@@ -4,7 +4,7 @@ set -o pipefail
 
 docker_path=hazx
 docker_img=optools
-docker_tag=3.0
+docker_tag=3.0-r0
 docker_base=ubuntu:jammy-20240911.1
 
 ## 代理

@@ -13,7 +13,7 @@
 ## 组件信息
 
 - 基础镜像：Ubuntu 22.04 (Jammy)
-- APT 源：北京外国语大学开源软件镜像站
+- APT 源：清华大学开源软件镜像站
 - 默认 ROOT 密码：wpuU2gurjYFLyBq
 - 默认时区：Asia/Shanghai
 - MySQL 工具版本：8.0.46
@@ -164,7 +164,7 @@ rdb_restore_command_behavior = "panic"
 
 ## 打包镜像
 
-您可以直接使用已经打包好的镜像 `hazx/optools:3.0`，若您有特殊需求也可在修改之后重新执行打包：
+您可以直接使用已经打包好的镜像 `hazx/optools:3.0-r0`，若您有特殊需求也可在修改之后重新执行打包：
 
 ```
 bash build.sh
