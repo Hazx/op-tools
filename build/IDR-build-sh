@@ -61,7 +61,7 @@ apt install -y openssh-server openssh-client
 sleep 6
 
 ## MySQL Client
-apt install -y mysql-client=8.0.42-0ubuntu0.22.04.1
+apt install -y mysql-client=8.0.46-0ubuntu0.22.04.5
 sleep 6
 
 ## MongoDB Client
@@ -69,13 +69,13 @@ pip install pymongo
 mkdir /op-tools/mongodb_init
 cd /op-tools/mongodb_init
 if [[ $arch == "aarch64" ]] || [[ $arch == "arm64" ]];then
-    wget https://mirrors.tuna.tsinghua.edu.cn/mongodb/apt/ubuntu/dists/jammy/mongodb-org/6.0/multiverse/binary-arm64/mongodb-org-tools_6.0.24_arm64.deb
-    wget https://mirrors.tuna.tsinghua.edu.cn/mongodb/apt/ubuntu/dists/jammy/mongodb-org/6.0/multiverse/binary-arm64/mongodb-database-tools_100.12.2_arm64.deb
-    wget https://mirrors.tuna.tsinghua.edu.cn/mongodb/apt/ubuntu/dists/jammy/mongodb-org/6.0/multiverse/binary-arm64/mongodb-org-database-tools-extra_6.0.24_arm64.deb
+    wget https://mirrors.tuna.tsinghua.edu.cn/mongodb/apt/ubuntu/dists/jammy/mongodb-org/6.0/multiverse/binary-arm64/mongodb-org-tools_6.0.30_arm64.deb
+    wget https://mirrors.tuna.tsinghua.edu.cn/mongodb/apt/ubuntu/dists/jammy/mongodb-org/6.0/multiverse/binary-arm64/mongodb-database-tools_100.20.1_arm64.deb
+    wget https://mirrors.tuna.tsinghua.edu.cn/mongodb/apt/ubuntu/dists/jammy/mongodb-org/6.0/multiverse/binary-arm64/mongodb-org-database-tools-extra_6.0.30_arm64.deb
 else
-    wget https://mirrors.tuna.tsinghua.edu.cn/mongodb/apt/ubuntu/dists/jammy/mongodb-org/6.0/multiverse/binary-amd64/mongodb-org-tools_6.0.24_amd64.deb
-    wget https://mirrors.tuna.tsinghua.edu.cn/mongodb/apt/ubuntu/dists/jammy/mongodb-org/6.0/multiverse/binary-amd64/mongodb-database-tools_100.12.2_amd64.deb
-    wget https://mirrors.tuna.tsinghua.edu.cn/mongodb/apt/ubuntu/dists/jammy/mongodb-org/6.0/multiverse/binary-amd64/mongodb-org-database-tools-extra_6.0.24_amd64.deb
+    wget https://mirrors.tuna.tsinghua.edu.cn/mongodb/apt/ubuntu/dists/jammy/mongodb-org/6.0/multiverse/binary-amd64/mongodb-org-tools_6.0.30_amd64.deb
+    wget https://mirrors.tuna.tsinghua.edu.cn/mongodb/apt/ubuntu/dists/jammy/mongodb-org/6.0/multiverse/binary-amd64/mongodb-database-tools_100.20.1_amd64.deb
+    wget https://mirrors.tuna.tsinghua.edu.cn/mongodb/apt/ubuntu/dists/jammy/mongodb-org/6.0/multiverse/binary-amd64/mongodb-org-database-tools-extra_6.0.30_amd64.deb
 fi
 apt install -y ./*.deb
 cd ..

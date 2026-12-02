@@ -15,8 +15,8 @@
 - APT 源：北京外国语大学开源软件镜像站
 - 默认 ROOT 密码：wpuU2gurjYFLyBq
 - 默认时区：Asia/Shanghai
-- MySQL 工具版本：8.0.42
-- Mongo 工具版本：6.0.24
+- MySQL 工具版本：8.0.46
+- Mongo 工具版本：6.0.30
 
 
 ## 可配置变量
