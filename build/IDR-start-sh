@@ -72,6 +72,20 @@ if [[ ${BK_CROND_MODE} == "mongo" ]] && [[ ${BK_CROND_TIME} ]];then
         "$BK_CROND_TIME" >> /var/spool/cron/crontabs/root
 fi
 
+## Redis 备份
+redis_backup_status=0
+if [[ ${1:-} == "bkredis" ]]; then
+    bash /op-tools/bk_redis.sh
+    redis_backup_status=$?
+    if [[ $redis_backup_status -ne 0 ]]; then
+        echo "[$(date +%Y%m%d-%H%M%S)] Redis 备份存在错误，退出码：$redis_backup_status；继续初始化容器服务" >&2
+    fi
+fi
+if [[ ${BK_CROND_MODE} == "redis" ]] && [[ ${BK_CROND_TIME} ]]; then
+    printf '\n%s /bin/bash /op-tools/bk_redis.sh >> /proc/1/fd/1 2>> /proc/1/fd/2\n' \
+        "$BK_CROND_TIME" >> /var/spool/cron/crontabs/root
+fi
+
 ## 启用 crontab 定时任务
 RUN_CROND_R=${RUN_CROND:-false}
 if [[ $RUN_CROND_R == true ]];then
@@ -93,4 +107,7 @@ if [[ ${1:-} == "bkmysql" ]]; then
 fi
 if [[ ${1:-} == "bkmongo" ]]; then
     exit "$mongo_backup_status"
+fi
+if [[ ${1:-} == "bkredis" ]]; then
+    exit "$redis_backup_status"
 fi

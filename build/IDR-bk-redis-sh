@@ -1,0 +1,270 @@
+#!/bin/bash
+
+# 使用标准 RDB 保存全部逻辑 DB 和绝对过期时间，RedisShake 可用于后续在线恢复。
+if [[ -f /op-tools/env ]]; then source /op-tools/env || exit 1; fi
+umask 077
+REDIS_ADDR_R=${REDIS_ADDR:-localhost}
+REDIS_PORT_R=${REDIS_PORT:-6379}
+REDIS_USER_R=${REDIS_USER:-}
+REDIS_PW_R=${REDIS_PW:-${REDISCLI_AUTH:-}}
+REDIS_CLUSTER_R=${REDIS_CLUSTER:-false}
+REDIS_TLS_R=${REDIS_TLS:-false}
+REDIS_CACERT_R=${REDIS_CACERT:-}
+REDIS_CERT_R=${REDIS_CERT:-}
+REDIS_KEY_R=${REDIS_KEY:-}
+REDIS_BK_TIMEOUT_R=${REDIS_BK_TIMEOUT:-3600}
+REDIS_BK_RETAIN_R=${BK_RETAIN:-14}
+REDIS_BK_DIR_R=${BK_DIR:-/mnt}
+
+log() { echo "[$(date +%Y%m%d-%H%M%S)] $*"; }
+error() { log "ERROR: $*" >&2; }
+
+if [[ ! $REDIS_PORT_R =~ ^[1-9][0-9]{0,4}$ ]] || (( REDIS_PORT_R > 65535 )); then
+    error "REDIS_PORT 必须为 1 到 65535 的整数"; exit 1
+fi
+if [[ ! $REDIS_BK_TIMEOUT_R =~ ^[1-9][0-9]{0,4}$ ]] || (( REDIS_BK_TIMEOUT_R > 86400 )); then
+    error "REDIS_BK_TIMEOUT 必须为 1 到 86400 的整数秒"; exit 1
+fi
+if [[ ! $REDIS_BK_RETAIN_R =~ ^[1-9][0-9]{0,8}$ ]]; then
+    error "BK_RETAIN 必须为 1 到 999999999 的整数"; exit 1
+fi
+if [[ $REDIS_CLUSTER_R != true && $REDIS_CLUSTER_R != false ]] \
+    || [[ $REDIS_TLS_R != true && $REDIS_TLS_R != false ]]; then
+    error "REDIS_CLUSTER 和 REDIS_TLS 只能为 true 或 false"; exit 1
+fi
+if [[ -n $REDIS_CERT_R && -z $REDIS_KEY_R || -z $REDIS_CERT_R && -n $REDIS_KEY_R ]]; then
+    error "REDIS_CERT 和 REDIS_KEY 需要同时配置"; exit 1
+fi
+for tool in redis-cli timeout python3 zip unzip tee; do
+    if ! command -v "$tool" >/dev/null; then error "缺少备份工具：$tool"; exit 1; fi
+done
+if [[ -n $REDIS_PW_R || -n $REDIS_USER_R ]]; then
+    export REDISCLI_AUTH="$REDIS_PW_R"
+else
+    unset REDISCLI_AUTH
+fi
+connection_options=()
+[[ -n $REDIS_USER_R ]] && connection_options+=(--user "$REDIS_USER_R")
+if [[ $REDIS_TLS_R == true ]]; then
+    connection_options+=(--tls)
+    for certificate in "$REDIS_CACERT_R" "$REDIS_CERT_R" "$REDIS_KEY_R"; do
+        if [[ -n $certificate && ! -r $certificate ]]; then
+            error "无法读取 TLS 文件：$certificate"; exit 1
+        fi
+    done
+    [[ -n $REDIS_CACERT_R ]] && connection_options+=(--cacert "$REDIS_CACERT_R")
+    [[ -n $REDIS_CERT_R ]] && connection_options+=(--cert "$REDIS_CERT_R" --key "$REDIS_KEY_R")
+fi
+mkdir -p -- "$REDIS_BK_DIR_R" || exit 1
+REDIS_BK_DIR_R=$(cd -- "$REDIS_BK_DIR_R" && pwd -P) || exit 1
+prefix=redis__node__
+[[ $REDIS_CLUSTER_R == true ]] && prefix=redis__cluster__
+run_dir=$(mktemp -d "$REDIS_BK_DIR_R/${prefix}$(date +%Y%m%d-%H%M%S)-XXXXXXXX") || exit 1
+run_name=${run_dir##*/}
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/optools-redis.XXXXXXXX") || exit 1
+trap 'rm -rf -- "$work_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+backup_log="$run_dir/redis-backup.log"
+status=0
+success_count=0
+failure_count=0
+
+if [[ $REDIS_CLUSTER_R == true ]]; then
+    log "读取 Redis Cluster 主分片清单"
+    timeout --signal=TERM --kill-after=10 "$REDIS_BK_TIMEOUT_R" redis-cli \
+        "${connection_options[@]}" -h "$REDIS_ADDR_R" -p "$REDIS_PORT_R" --raw CLUSTER NODES \
+        2>&1 > "$run_dir/cluster-nodes.txt" | tee -a "$backup_log" >&2
+    command_status=("${PIPESTATUS[@]}")
+    if (( command_status[0] != 0 || command_status[1] != 0 )); then status=1; fi
+    python3 - "$run_dir/cluster-nodes.txt" "$work_dir/targets" "$run_dir/nodes.json" <<'PY' 2>&1 | tee -a "$backup_log" >&2
+import json
+from pathlib import Path
+import re
+import sys
+
+nodes = []
+seen = set()
+covered_slots = set()
+failed = False
+for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines():
+    parts = line.split()
+    if len(parts) < 8:
+        print('ERROR: invalid CLUSTER NODES response: ' + line, file=sys.stderr)
+        failed = True
+        continue
+    flags = set(parts[2].split(','))
+    if 'master' not in flags:
+        continue
+    try:
+        node_id = parts[0]
+        if not re.fullmatch('[0-9a-fA-F]{40}', node_id) or node_id in seen:
+            raise ValueError('invalid or duplicated node ID')
+        host, port = parts[1].split(',', 1)[0].split('@', 1)[0].rsplit(':', 1)
+        host = host.strip('[]')
+        if not host or not 0 < int(port) <= 65535:
+            raise ValueError('invalid node address')
+        if flags & {'fail', 'fail?', 'handshake', 'noaddr'} or parts[7] != 'connected' \
+                or any(slot.startswith('[') for slot in parts[8:]):
+            print('ERROR: unhealthy node or slot migration: ' + node_id, file=sys.stderr)
+            failed = True
+        seen.add(node_id)
+        nodes.append(dict(id=node_id, host=host, port=str(int(port)), slots=parts[8:]))
+        for assignment in parts[8:]:
+            if assignment.startswith('['):
+                continue
+            bounds = assignment.split('-')
+            if len(bounds) not in (1, 2):
+                raise ValueError('invalid slot assignment')
+            first, last = int(bounds[0]), int(bounds[-1])
+            if not 0 <= first <= last < 16384:
+                raise ValueError('slot assignment is outside 0-16383')
+            assigned = set(range(first, last + 1))
+            if covered_slots & assigned:
+                raise ValueError('duplicated slot ownership')
+            covered_slots.update(assigned)
+    except ValueError as exc:
+        print('ERROR: invalid master node: ' + str(exc), file=sys.stderr)
+        failed = True
+if not nodes:
+    print('ERROR: no Redis Cluster masters discovered', file=sys.stderr)
+    failed = True
+if len(covered_slots) != 16384:
+    print('ERROR: incomplete cluster slot coverage: %s/16384' % len(covered_slots), file=sys.stderr)
+    failed = True
+Path(sys.argv[2]).write_bytes(b''.join(value.encode('utf-8') + b'\0'
+                                     for node in nodes for value in (node['id'], node['host'], node['port'])))
+Path(sys.argv[3]).write_text(json.dumps(nodes, ensure_ascii=False, indent=2), encoding='utf-8')
+sys.exit(1 if failed else 0)
+PY
+    command_status=("${PIPESTATUS[@]}")
+    if (( command_status[0] != 0 || command_status[1] != 0 )); then status=1; fi
+fi
+if [[ ! -s "$work_dir/targets" ]]; then
+    if [[ $REDIS_CLUSTER_R == true ]]; then
+        error "无法取得完整主分片清单，仍尝试备份入口节点，本批次标记为错误包"
+        status=1
+    fi
+    printf 'seed\0%s\0%s\0' "$REDIS_ADDR_R" "$REDIS_PORT_R" > "$work_dir/targets" || exit 1
+fi
+
+backup_node() {
+    local node_id=$1 host=$2 port=$3 target="$run_dir/dump.rdb" attempt result=1
+    local -a pipeline_status
+    if [[ $REDIS_CLUSTER_R == true ]]; then target="$run_dir/nodes/$node_id/dump.rdb"; fi
+    mkdir -p -- "${target%/*}" || return 1
+    for attempt in 1 2 3; do
+        log "正在导出 Redis $host:$port（节点 $node_id，第 ${attempt}/3 次）"
+        printf '\n[%s] node=%s address=%s:%s attempt=%s/3\n' \
+            "$(date +%Y%m%d-%H%M%S)" "$node_id" "$host" "$port" "$attempt" >> "$backup_log"
+        rm -f -- "$target" "$target.sha256" || return 1
+        timeout --signal=TERM --kill-after=10 "$REDIS_BK_TIMEOUT_R" redis-cli \
+            "${connection_options[@]}" -h "$host" -p "$port" --rdb "$target" \
+            2>&1 | tee -a "$backup_log" >&2
+        pipeline_status=("${PIPESTATUS[@]}")
+        result=${pipeline_status[0]}
+        printf 'redis_cli_exit=%s log_exit=%s\n' "${pipeline_status[0]}" \
+            "${pipeline_status[1]}" >> "$backup_log" || result=1
+        if (( pipeline_status[1] != 0 )); then result=1; fi
+        if (( result == 0 )); then
+            # 流式校验 RDB 的 Redis CRC64/Jones 校验和，并生成独立 SHA-256 清单。
+            python3 - "$target" <<'PY' 2>&1 | tee -a "$backup_log" >&2
+import hashlib
+from pathlib import Path
+import struct
+import sys
+
+path = Path(sys.argv[1])
+with path.open('rb') as stream:
+    size = path.stat().st_size
+    header = stream.read(9)
+    if size < 18 or header[:5] != b'REDIS' or not header[5:].isdigit() or int(header[5:]) < 5:
+        raise ValueError('Invalid or incomplete RDB header: ' + str(path))
+    stream.seek(-9, 2)
+    tail = stream.read(9)
+    if tail[0] != 255:
+        raise ValueError('RDB EOF marker is missing: ' + str(path))
+    expected = struct.unpack('<Q', tail[1:])[0]
+    table = []
+    for value in range(256):
+        for _ in range(8):
+            value = (value >> 1) ^ (0x95AC9329AC4BC9B5 if value & 1 else 0)
+        table.append(value)
+    crc = 0
+    sha = hashlib.sha256()
+    stream.seek(0)
+    remaining = size - 8
+    while remaining:
+        block = stream.read(min(1024 * 1024, remaining))
+        if not block:
+            raise ValueError('RDB was truncated during verification')
+        remaining -= len(block)
+        sha.update(block)
+        if expected:
+            for byte in block:
+                crc = table[(crc ^ byte) & 255] ^ (crc >> 8)
+    if expected and crc != expected:
+        raise ValueError('RDB CRC64 checksum mismatch: ' + str(path))
+    sha.update(tail[1:])
+    if not expected:
+        print('WARNING: source RDB checksum is disabled; checked header/EOF and generated SHA-256')
+path.with_name(path.name + '.sha256').write_text(sha.hexdigest() + '  ' + path.name + '\n', encoding='ascii')
+print('RDB verified: bytes=%s sha256=%s' % (size, sha.hexdigest()))
+PY
+            pipeline_status=("${PIPESTATUS[@]}")
+            if (( pipeline_status[0] == 0 && pipeline_status[1] == 0 )); then return 0; fi
+            result=1
+        fi
+        error "Redis $host:$port 导出或校验失败，退出码 $result"
+        if (( attempt < 3 )); then sleep 30; fi
+    done
+    return 1
+}
+
+while IFS= read -r -d '' node_id && IFS= read -r -d '' host && IFS= read -r -d '' port; do
+    if backup_node "$node_id" "$host" "$port"; then
+        ((success_count += 1))
+    else
+        ((failure_count += 1))
+        status=1
+    fi
+done < "$work_dir/targets"
+
+printf 'format=rdb\nsource=%s:%s\ncluster=%s\nsuccess=%s\nfailed=%s\ndump_status=%s\n' \
+    "$REDIS_ADDR_R" "$REDIS_PORT_R" "$REDIS_CLUSTER_R" "$success_count" "$failure_count" "$status" \
+    > "$run_dir/backup.meta" || status=1
+archive="$run_dir.zip"
+if (( status != 0 )); then archive="$run_dir---err---.zip"; fi
+temp_archive="$REDIS_BK_DIR_R/.$run_name.partial.zip"
+log "正在压缩并校验：$archive"
+{
+    (cd -- "$REDIS_BK_DIR_R" && zip -9 -r "$temp_archive" "$run_name") && unzip -t "$temp_archive"
+} 2>&1 | tee "$work_dir/archive.log" >&2
+archive_status=("${PIPESTATUS[@]}")
+if (( archive_status[0] == 0 && archive_status[1] == 0 )) && mv -- "$temp_archive" "$archive"; then
+    log "已保存 Redis 备份：$archive"
+    if ! rm -rf -- "$run_dir"; then error "无法清理本次原目录：$run_dir"; status=1; fi
+else
+    cp -- "$work_dir/archive.log" "$run_dir/archive.log"
+    error "归档失败，保留本次原目录和临时压缩文件：$run_dir"
+    status=1
+fi
+
+if (( status == 0 )); then
+    retained=0
+    while IFS= read -r -d '' backup_path; do
+        backup_tag=${backup_path##*/}
+        [[ $backup_tag != "$prefix"* || $backup_tag == *---err---.zip ]] && continue
+        backup_tag=${backup_tag#"$prefix"}
+        [[ $backup_tag =~ ^[0-9]{8}-[0-9]{6}-[[:alnum:]]{8}\.zip$ ]] || continue
+        ((retained += 1))
+        if (( retained > REDIS_BK_RETAIN_R )); then
+            log "清理 Redis 历史正常备份：$backup_path"
+            if ! rm -f -- "$backup_path"; then status=1; fi
+        fi
+    done < <(find "$REDIS_BK_DIR_R" -mindepth 1 -maxdepth 1 -type f -name 'redis_*.zip' -print0 | sort -zr)
+else
+    error "本次备份存在错误，跳过历史备份清理"
+fi
+log "Redis 备份处理结束：正常 $success_count 个节点，异常 $failure_count 个节点，任务退出码 $status"
+exit "$status"

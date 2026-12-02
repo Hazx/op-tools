@@ -1,8 +1,9 @@
 #!/bin/bash
+set -e
 
 ## 准备APT源
 mv /etc/apt/sources.list /etc/apt/sources.list.bk
-arch=$(uname -p)
+arch=$(uname -m)
 if [[ $arch == "x86_64" ]] || [[ $arch == "amd64" ]];then
     cat <<EOF > /etc/apt/sources.list
     deb http://mirrors.bfsu.edu.cn/ubuntu/ jammy main restricted universe multiverse
@@ -31,7 +32,7 @@ elif [[ $arch == "aarch64" ]] || [[ $arch == "arm64" ]];then
 EOF
 else
     echo "arch not support."
-    exit
+    exit 1
 fi
 apt update -y
 # apt upgrade -y
@@ -44,7 +45,7 @@ cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
 date -R
 
 ## 基础组件
-apt install -y expect zip unzip gzip python3-pip wget curl sudo libaio1 cron iputils-ping
+apt install -y expect zip unzip gzip python3-pip wget curl ca-certificates sudo libaio1 cron iputils-ping
 sleep 6
 
 ## 配置 pip 源
@@ -81,6 +82,29 @@ apt install -y ./*.deb
 cd ..
 rm -fr /op-tools/mongodb_init
 sleep 6
+
+## RedisTools
+apt install -y redis-tools
+
+## RedisShake
+(
+    redis_shake_version=v4.9.0
+    case "$arch" in
+        x86_64|amd64) redis_shake_arch=amd64 ;;
+        aarch64|arm64) redis_shake_arch=arm64 ;;
+        *) echo "RedisShake 不支持的架构：$arch" >&2; exit 1 ;;
+    esac
+    redis_shake_tmp=$(mktemp -d /tmp/optools-redis-shake.XXXXXXXX)
+    trap 'rm -rf -- "$redis_shake_tmp"' EXIT
+    redis_shake_archive="redis-shake-${redis_shake_version}-linux-${redis_shake_arch}.tar.gz"
+    curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
+        "https://github.com/tair-opensource/RedisShake/releases/download/${redis_shake_version}/${redis_shake_archive}" \
+        --output "$redis_shake_tmp/redis-shake.tar.gz"
+    tar -xzf "$redis_shake_tmp/redis-shake.tar.gz" --no-same-owner -C "$redis_shake_tmp"
+    install -d /usr/local/bin
+    install -m 0755 "$redis_shake_tmp/redis-shake" /usr/local/bin/redis-shake
+    /usr/local/bin/redis-shake --version
+)
 
 mkdir -p /mnt
 chmod a+x /op-tools/*.sh
