@@ -36,7 +36,8 @@ WORKDIR /op-tools
 CMD /op-tools/start.sh
 EOF
 
+arch=$(uname -p)
 docker build --progress=plain -t ${docker_path}/${docker_img}:${docker_tag} .
-docker save ${docker_path}/${docker_img}:${docker_tag} | gzip -c > ${docker_img}-${docker_tag}.tar.gz
+docker save ${docker_path}/${docker_img}:${docker_tag} | gzip -c > ${docker_img}-${docker_tag}-${arch}.tar.gz
 docker rmi ${docker_path}/${docker_img}:${docker_tag}
 rm -f Dockerfile
