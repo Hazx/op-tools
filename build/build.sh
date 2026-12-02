@@ -2,14 +2,23 @@
 
 docker_path=hazx
 docker_img=optools
-docker_tag=2.4
+docker_tag=3.0
 docker_base=ubuntu:jammy-20240911.1
-web_svc_img=hazx/hmengine-fe:1.7
 
 arch=$(uname -p)
 if [[ $arch == "aarch64" ]] || [[ $arch == "arm64" ]];then
     docker_tag=${docker_tag}-arm
-    web_svc_img=${web_svc_img}-arm
+fi
+
+## 代理
+if [ $http_proxy ];then
+    echo "export http_proxy=${http_proxy}" >> IDR-env
+fi
+if [ $https_proxy ];then
+    echo "export https_proxy=${https_proxy}" >> IDR-env
+fi
+if [ $no_proxy ];then
+    echo "export no_proxy=\"${no_proxy}\"" >> IDR-env
 fi
 
 rm -f Dockerfile
