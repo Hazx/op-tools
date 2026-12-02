@@ -1,19 +1,13 @@
 #!/bin/bash
 
 ## 转储环境变量
-rm -f /op-tools/env
-env | grep -v _= > /op-tools/env-tmp
-echo '#!/bin/bash' > /op-tools/env
-while read line; do
-    var_name=${line%%=*}
-    var_value=${line#*=}
-    if [[ $var_value != \"*\" ]]; then
-      var_value="\"$var_value\""
-    fi
-    echo "export $var_name=$var_value" >> /op-tools/env
-done < /op-tools/env-tmp
-rm -f /op-tools/env-tmp
-chmod +x /op-tools/env
+(
+    umask 077
+    # Bash 自行转义环境变量，避免密码中的 $、引号等在 cron 中被再次展开。
+    echo '#!/bin/bash' > /op-tools/env
+    export -p >> /op-tools/env
+    chmod 600 /op-tools/env
+)
 
 ## 修改 ROOT 密码
 echo "root:${SET_PWD:-"wpuU2gurjYFLyBq"}" | chpasswd
@@ -50,19 +44,32 @@ if [[ $RUN_SSH_R == true ]];then
 fi
 
 ## MySQL 备份
+mysql_backup_status=0
 if [[ $1 == "bkmysql" ]];then
-bash /op-tools/bk_mysql.sh
+    bash /op-tools/bk_mysql.sh
+    mysql_backup_status=$?
+    if [[ $mysql_backup_status -ne 0 ]]; then
+        echo "[$(date +%Y%m%d-%H%M%S)] MySQL 备份存在错误，退出码：$mysql_backup_status；继续初始化容器服务" >&2
+    fi
 fi
 if [[ ${BK_CROND_MODE} == "mysql" ]] && [[ ${BK_CROND_TIME} ]];then
-    echo -e "\n${BK_CROND_TIME} /op-tools/bk_mysql.sh > /dev/stdout 2> /dev/stderr\n" >> /var/spool/cron/crontabs/root
+    # cron 的 /dev/stdout 不一定指向容器日志，显式连接容器 PID 1 的输出。
+    printf '\n%s /bin/bash /op-tools/bk_mysql.sh >> /proc/1/fd/1 2>> /proc/1/fd/2\n' \
+        "$BK_CROND_TIME" >> /var/spool/cron/crontabs/root
 fi
 
 ## MongoDB 备份
+mongo_backup_status=0
 if [[ $1 == "bkmongo" ]];then
-bash /op-tools/bk_mongo.sh
+    bash /op-tools/bk_mongo.sh
+    mongo_backup_status=$?
+    if [[ $mongo_backup_status -ne 0 ]]; then
+        echo "[$(date +%Y%m%d-%H%M%S)] MongoDB 备份存在错误，退出码：$mongo_backup_status；继续初始化容器服务" >&2
+    fi
 fi
 if [[ ${BK_CROND_MODE} == "mongo" ]] && [[ ${BK_CROND_TIME} ]];then
-    echo -e "\n${BK_CROND_TIME} /op-tools/bk_mongo.sh > /dev/stdout 2> /dev/stderr\n" >> /var/spool/cron/crontabs/root
+    printf '\n%s /bin/bash /op-tools/bk_mongo.sh >> /proc/1/fd/1 2>> /proc/1/fd/2\n' \
+        "$BK_CROND_TIME" >> /var/spool/cron/crontabs/root
 fi
 
 ## 启用 crontab 定时任务
@@ -78,4 +85,12 @@ fi
 RUN_KEEP_R=${RUN_KEEP:-false}
 if [[ $RUN_KEEP_R == true ]];then
     tail -f /dev/null
+fi
+
+## 单次任务时的退出码
+if [[ ${1:-} == "bkmysql" ]]; then
+    exit "$mysql_backup_status"
+fi
+if [[ ${1:-} == "bkmongo" ]]; then
+    exit "$mongo_backup_status"
 fi
