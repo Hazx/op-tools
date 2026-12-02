@@ -28,14 +28,16 @@
 - `MYSQL_ADDR`：MySQL 地址
 - `MYSQL_PORT`：MySQL 端口（默认 `3306`）
 - `MYSQL_USER`：MySQL 认证用户（默认 `root`）
-- `MYSQL_PW`：MySQL 认证密码（若含 `$` 和 `"` 请在字符前增加 `\`）
+- `MYSQL_PW`：MySQL 认证密码
 - `MYSQL_DB`：MySQL 库名（填 `_ALL_` 则为所有库）
 - `MONGO_ADDR`：MongoDB 地址
 - `MONGO_PORT`：MongoDB 端口（默认 `27017`）
 - `MONGO_USER`：MongoDB 认证用户（默认 `root`）
-- `MONGO_PW`：MongoDB 认证密码（若含 `$` 和 `"` 请在字符前增加 `\`）
+- `MONGO_PW`：MongoDB 认证密码
 - `MONGO_DB`：MongoDB 库名（填 `_ALL_` 则为所有库）
 - `MONGO_AUTHDB`：MongoDB 认证库名（默认 `admin`）
+- `MONGO_URI`：可选 MongoDB 连接串，填写后代替地址、端口、账号、密码和认证库变量；不填数据库路径，用 `MONGO_DB` 选择范围
+- `MONGO_OPLOG`：是否使用 oplog（`auto` / `true` / `false`，默认 `auto`，全库副本集自动使用 oplog，单库使用普通导出）
 - `BK_RETAIN`：备份保留个数（默认 `14`）
 - `BK_DIR`：备份目录（默认 `/mnt`）
 - `BK_CROND_MODE`：备份计划任务类型（`mysql` / `mongo`）
@@ -78,6 +80,16 @@ Linux Crontab 定时任务。
 
 如需立即备份数据库，可在创建容器时增加运行命令 `/op-tools/start.sh bkmysql`。若只是创建定时任务，则不加运行命令。
 
+导出使用 `--databases --routines --events --triggers --single-transaction --quick --hex-blob --default-character-set=utf8mb4 --set-gtid-purged=OFF --force`，包含建库语句、表结构与数据、视图、存储过程、函数、触发器和 Event；导出 `mysql` 时额外使用 `--flush-privileges`。
+
+每个库最多尝试三次，失败后间隔30秒重试。每次重试重新导出 SQL，日志记录全部尝试；最终成功则生成普通压缩包，最终失败仍将最后一次 SQL（可能为空或不完整）与日志一起压缩，并在添加 `---err---` 标记：
+
+包内包含对应的 `.sql` 和 `.dump.log`，导出错误也会实时输出到容器日志。压缩包经过完整性校验并完成归档后才删除原 SQL 和日志；压缩、校验或归档失败则保留原文件及临时压缩文件，继续下一库。压缩完整性校验不代表 SQL 可完整恢复。
+
+`BK_RETAIN` 对 MySQL 表示保留正常备份的份数。异常批次跳过历史清理；全库异常目录带有 `.backup-incomplete` 标记，单库错误包带有 `---err---`，这些异常产物不参与正常备份轮换，需要运维排查后手动清理。
+
+注意：逐库导出不提供跨库统一时间点；事务快照仅保证 InnoDB 数据一致性，备份时应避免 DDL，非事务表需另行安排锁定或停写。`mysql` 系统库备份主要用于相同兼容版本的恢复，不应直接跨版本覆盖；MySQL 内部数据字典及部分系统日志内容不由 `mysqldump` 完整导出。本方案不包含 binlog 持续归档，也不用于自动初始化 GTID 复制，仍需定期进行实际恢复验证。
+
 
 ### MongoDB 数据库备份
 
@@ -89,11 +101,21 @@ Linux Crontab 定时任务。
 
 如需立即备份数据库，可在创建容器时增加运行命令 `/op-tools/start.sh bkmongo`。若只是创建定时任务，则不加运行命令。
 
+自动探测和库清单使用镜像已有的 PyMongo，账号需要具有完整库清单和备份范围所需的读取权限。探测/库清单失败时仍尝试全实例导出，但整批归档为错误包；强制 oplog 模式不降级为普通导出。当前自动一致性模式不支持分片集群。副本集建议通过 `MONGO_URI` 填写成员列表和 `replicaSet`；URI 中有特殊字符的凭据需要按 MongoDB URI 规则编码。
+
+每个普通数据库或整实例最多重试三次，间隔30秒；每次清理本次范围上一轮的数据，避免混入旧尝试。日志会实时写到容器输出，并保存到包内 `mongodump.log`。普通逐库模式会继续后续库；oplog 模式必须作为完整实例处理，不能拆成独立单库的一致性备份。
+
+每次任务使用唯一目录，仅打包、清理本次数据。压缩包内包含 `dump/` 中的 BSON 和集合元数据、`mongodump.log`、无凭据的 `plan.json` 及 `backup.meta`。最终存在导出、探测或日志错误时，仍将已有数据和日志压缩，在 `.zip` 前添加 `---err---`；例如 `mongo__all__20261201-020000-xxxxxxxx---err---.zip`，此包只能用于排查或尝试部分恢复。
+
+`BK_RETAIN` 对 MongoDB 表示保留正常备份的份数。存在错误的任务不触发轮换；错误包、原始失败目录和临时压缩文件不参与正常轮换，由运维排查后手动清理。不同 MongoDB 实例请使用独立 `BK_DIR`。
+
+普通单库/逐库在线导出不保证统一时间点，也不会暂停写入。副本集 oplog 备份解压后，需要针对包内 `dump/` 使用 `mongorestore --oplogReplay` 完整恢复，不能与单库或命名空间过滤混用。压缩校验仅检查文件完整性，仍需在隔离 MongoDB 6.0 环境进行实际恢复验证。
+
 
 
 ## 打包镜像
 
-您可以直接使用已经打包好的镜像 `hazx/optools:2.4`（ARM64平台请使用镜像 `hazx/optools:2.4-arm`），若您有特殊需求也可在修改之后重新执行打包：
+您可以直接使用已经打包好的镜像 `hazx/optools:3.0`，若您有特殊需求也可在修改之后重新执行打包：
 
 ```
 bash build.sh
