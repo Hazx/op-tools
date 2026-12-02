@@ -1,57 +1,272 @@
 #!/bin/bash
 
-## 环境变量
-source /op-tools/env
+# 不使用 set -e：普通逐库备份中，单库失败不能阻止后续库。
+if [[ -f /op-tools/env ]]; then
+    source /op-tools/env || exit 1
+fi
+umask 077
 MONGO_ADDR_R=${MONGO_ADDR:-localhost}
 MONGO_PORT_R=${MONGO_PORT:-27017}
 MONGO_USER_R=${MONGO_USER:-root}
 MONGO_PW_R=${MONGO_PW:-root}
-MONGO_DB_R=${MONGO_DB:=_ALL_}
-MONGO_AUTHDB_R=${MONGO_AUTHDB:=admin}
+MONGO_DB_R=${MONGO_DB:-_ALL_}
+MONGO_AUTHDB_R=${MONGO_AUTHDB:-admin}
+MONGO_URI_R=${MONGO_URI:-}
+MONGO_OPLOG_R=${MONGO_OPLOG:-auto}
 MONGO_BK_RETAIN_R=${BK_RETAIN:-14}
 MONGO_BK_DIR_R=${BK_DIR:-/mnt}
 
+log() { echo "[$(date +%Y%m%d-%H%M%S)] $*"; }
+error() { log "ERROR: $*" >&2; }
 
-## 唯一时间tag（保存用）
-date_tag=$(date +%Y%m%d-%H%M)
-echo "[$(date +%Y%m%d-%H%M%S)] 准备开始备份任务..."
-echo "[$(date +%Y%m%d-%H%M%S)] 备份date_tag=${date_tag}"
-
-## 备份 MongoDB 数据库
-if [[ $MONGO_DB_R == "_ALL_" ]];then
-    echo "[$(date +%Y%m%d-%H%M%S)] 正在备份全库..."
-    mkdir -p ${MONGO_BK_DIR_R}/mongo__all__${date_tag}
-    mongodump -h ${MONGO_ADDR_R} --port ${MONGO_PORT_R} -u ${MONGO_USER_R} -p=${MONGO_PW_R} --authenticationDatabase ${MONGO_AUTHDB_R} -o ${MONGO_BK_DIR_R}/mongo__all__${date_tag}
-else
-    echo "[$(date +%Y%m%d-%H%M%S)] 正在备份库 ${MONGO_DB_R} ..."
-    mkdir -p ${MONGO_BK_DIR_R}/mongo_${MONGO_DB_R}_${date_tag}
-    mongodump -h ${MONGO_ADDR_R} --port ${MONGO_PORT_R} -u ${MONGO_USER_R} -p=${MONGO_PW_R} -d ${MONGO_DB_R} --authenticationDatabase ${MONGO_AUTHDB_R} -o ${MONGO_BK_DIR_R}/mongo_${MONGO_DB_R}_${date_tag}
+if [[ ! $MONGO_BK_RETAIN_R =~ ^[1-9][0-9]{0,8}$ ]]; then
+    error "BK_RETAIN 必须为 1 到 999999999 的整数"
+    exit 1
 fi
-
-## 打包压缩
-echo "[$(date +%Y%m%d-%H%M%S)] 正在压缩备份..."
-cd ${MONGO_BK_DIR_R}
-ls -d -1 mongo_* | grep -v .zip | xargs -I {} zip -r {}.zip {}
-ls -d -1 mongo_* | grep -v .zip | xargs -I {} rm -fr {}
-
-## 清理过时的备份数据
-cd ${MONGO_BK_DIR_R}
-if [[ $MONGO_DB_R == "_ALL_" ]];then
-    bk_num=$(ls -Art mongo__all__*.zip | wc -l)
-else
-    bk_num=$(ls -Art mongo_${MONGO_DB_R}_*.zip | wc -l)
+case "$MONGO_OPLOG_R" in
+    auto|true|false) ;;
+    *) error "MONGO_OPLOG 只能为 auto、true、false"; exit 1 ;;
+esac
+if [[ $MONGO_DB_R == */* || $MONGO_DB_R == *\\* || $MONGO_DB_R == . || $MONGO_DB_R == .. ]]; then
+    error "MONGO_DB 包含非法路径字符"
+    exit 1
 fi
-if [[ $bk_num -gt ${MONGO_BK_RETAIN_R} ]];then
-    echo "[$(date +%Y%m%d-%H%M%S)] 正在清理历史备份..."
-    if [[ $MONGO_DB_R == "_ALL_" ]];then
-        find ${MONGO_BK_DIR_R}/ -name "mongo__all__*.zip" | sort -r | sed -e 1,${MONGO_BK_RETAIN_R}d | xargs -I {} rm -f {}
-    else
-        find ${MONGO_BK_DIR_R}/ -name "mongo_${MONGO_DB_R}_*.zip" | sort -r | sed -e 1,${MONGO_BK_RETAIN_R}d | xargs -I {} rm -f {}
+if [[ $MONGO_OPLOG_R == true && $MONGO_DB_R != _ALL_ ]]; then
+    error "MONGO_OPLOG=true 仅支持 MONGO_DB=_ALL_，不能与单库导出混用"
+    exit 1
+fi
+for tool in python3 mongodump zip unzip tee; do
+    if ! command -v "$tool" >/dev/null; then
+        error "缺少备份工具：$tool"
+        exit 1
     fi
+done
+mkdir -p -- "$MONGO_BK_DIR_R" || exit 1
+MONGO_BK_DIR_R=$(cd -- "$MONGO_BK_DIR_R" && pwd -P) || exit 1
+if [[ $MONGO_DB_R == _ALL_ ]]; then
+    prefix=mongo__all__
+else
+    prefix="mongo_${MONGO_DB_R}_"
+fi
+run_dir=$(mktemp -d "$MONGO_BK_DIR_R/${prefix}$(date +%Y%m%d-%H%M%S)-XXXXXXXX") || exit 1
+run_name=${run_dir##*/}
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/optools-mongo.XXXXXXXX") || exit 1
+# 工作目录只放临时凭据和计划，不放需要保留的导出数据。
+trap 'rm -rf -- "$work_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+backup_log="$run_dir/mongodump.log"
+status=0
+success_count=0
+failure_count=0
+export MONGO_ADDR_R MONGO_PORT_R MONGO_USER_R MONGO_PW_R MONGO_AUTHDB_R
+export MONGO_DB_R MONGO_URI_R MONGO_OPLOG_R
+
+# JSON 也是合法 YAML，避免密码引号、换行等被配置解析器误解。
+# 使用镜像已有的 PyMongo 探测拓扑、读取库清单；探测失败仍尝试原范围导出并标记异常。
+python3 - "$work_dir" <<'PY' 2>&1 | tee -a "$backup_log" >&2
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.parse import urlsplit
+
+work = Path(sys.argv[1])
+uri = os.environ['MONGO_URI_R']
+password = os.environ['MONGO_PW_R']
+database = os.environ['MONGO_DB_R']
+oplog = os.environ['MONGO_OPLOG_R']
+if uri and urlsplit(uri).path not in ('', '/'):
+    print('ERROR: MONGO_URI 不应包含数据库路径，请用 MONGO_DB 选择备份范围', file=sys.stderr)
+    sys.exit(2)
+config = {'uri': uri} if uri else {'password': password}
+(work / 'mongo.yml').write_text(json.dumps(config, ensure_ascii=False), encoding='utf-8')
+mode = 'oplog' if oplog == 'true' else 'instance'
+topology = 'not_checked'
+databases = []
+failed = False
+client = None
+try:
+    if database != '_ALL_':
+        mode = 'databases'
+        databases = [database]
+    else:
+        from pymongo import MongoClient
+        options = dict(serverSelectionTimeoutMS=10000, connectTimeoutMS=10000, socketTimeoutMS=10000)
+        if uri:
+            client = MongoClient(uri, **options)
+        else:
+            client = MongoClient(host=os.environ['MONGO_ADDR_R'], port=int(os.environ['MONGO_PORT_R']),
+                                 username=os.environ['MONGO_USER_R'], password=password,
+                                 authSource=os.environ['MONGO_AUTHDB_R'], **options)
+        hello = client.admin.command('hello')
+        topology = 'replica_set' if hello.get('setName') else 'standalone'
+        if hello.get('msg') == 'isdbgrid':
+            raise RuntimeError('当前自动备份模式不支持分片集群一致性备份')
+        if oplog == 'true' or (oplog == 'auto' and topology == 'replica_set'):
+            mode = 'oplog'
+            if topology != 'replica_set':
+                raise RuntimeError('MONGO_OPLOG=true 需要副本集成员')
+        else:
+            # 要求完整库清单，避免账号只能看到部分库却被当作全库备份。
+            databases = [db['name'] for db in client.list_databases(nameOnly=True, authorizedDatabases=False)
+                         if db['name'] != 'local']
+            if not databases:
+                raise RuntimeError('未发现可备份数据库')
+            mode = 'databases'
+except Exception as exc:
+    message = str(exc)
+    for secret in (uri, password):
+        if secret:
+            message = message.replace(secret, '***')
+    print('ERROR: MongoDB 探测/库清单失败：' + message, file=sys.stderr)
+    print('ERROR: 将继续尝试实例导出，本次归档将标记为错误包', file=sys.stderr)
+    failed = True
+finally:
+    if client is not None:
+        client.close()
+(work / 'mode').write_text(mode, encoding='utf-8')
+(work / 'databases').write_bytes(b''.join(name.encode('utf-8') + b'\0' for name in databases))
+(work / 'plan.json').write_text(json.dumps(dict(topology=topology, mode=mode, database=database,
+                                              preparation_failed=failed), ensure_ascii=False), encoding='utf-8')
+print('MongoDB topology=%s backup_mode=%s database_count=%s' % (topology, mode, len(databases)))
+sys.exit(1 if failed else 0)
+PY
+prepare_status=("${PIPESTATUS[@]}")
+preparation_failed=0
+if (( prepare_status[0] != 0 || prepare_status[1] != 0 )); then
+    preparation_failed=1
+    status=1
+fi
+mode=unavailable
+if [[ -f "$work_dir/mode" ]]; then
+    mode=$(cat "$work_dir/mode")
+fi
+if [[ -f "$work_dir/plan.json" ]]; then
+    cp -- "$work_dir/plan.json" "$run_dir/plan.json" || status=1
+fi
+mongo_options=("--config=$work_dir/mongo.yml")
+if [[ -z $MONGO_URI_R ]]; then
+    mongo_options+=("--host=$MONGO_ADDR_R" "--port=$MONGO_PORT_R"
+        "--username=$MONGO_USER_R" "--authenticationDatabase=$MONGO_AUTHDB_R")
 fi
 
-echo "[$(date +%Y%m%d-%H%M%S)] 备份完成"
-echo ""
+backup_scope() {
+    local scope=$1 db_name=${2:-} target="$run_dir/dump"
+    local label=实例 attempt dump_status=1
+    local -a options=("${mongo_options[@]}") pipeline_status
+    if [[ $scope == database ]]; then
+        label=$db_name
+        if [[ -z $db_name || $db_name == */* || $db_name == *\\* || $db_name == . || $db_name == .. ]]; then
+            error "库名包含非法路径字符，跳过该库"
+            return 1
+        fi
+        target="$run_dir/dump/$db_name"
+        options+=("--db=$db_name")
+    elif [[ $mode == oplog ]]; then
+        options+=(--oplog)
+    fi
+    for attempt in 1 2 3; do
+        log "正在导出 MongoDB $label（第 ${attempt}/3 次，模式 $mode）"
+        printf '\n[%s] scope=%s database=%s attempt=%s/3\n' \
+            "$(date +%Y%m%d-%H%M%S)" "$scope" "$db_name" "$attempt" >> "$backup_log"
+        # 只删除本次任务、本次范围的旧尝试，避免不同重试的数据混在一起。
+        if ! rm -rf -- "$target"; then
+            error "无法清理本次导出目录：$target"
+            return 1
+        fi
+        mongodump "${options[@]}" "--out=$run_dir/dump" 2>&1 | tee -a "$backup_log" >&2
+        pipeline_status=("${PIPESTATUS[@]}")
+        dump_status=${pipeline_status[0]}
+        printf 'mongodump_exit=%s log_exit=%s\n' "${pipeline_status[0]}" \
+            "${pipeline_status[1]}" >> "$backup_log" || dump_status=1
+        if (( pipeline_status[1] != 0 )); then dump_status=1; fi
+        if (( dump_status == 0 )); then
+            if [[ ! -d $target ]] || [[ -z $(find "$target" -type f -print -quit) ]]; then
+                error "导出返回成功但未产生数据/元数据文件：$label"
+                printf 'ERROR: no dump files for %s\n' "$label" >> "$backup_log"
+                dump_status=1
+            elif [[ $mode == oplog && ! -f "$run_dir/dump/oplog.bson" ]]; then
+                error "副本集备份缺少 oplog.bson"
+                printf 'ERROR: oplog.bson is missing\n' >> "$backup_log"
+                dump_status=1
+            else
+                return 0
+            fi
+        fi
+        error "MongoDB $label 导出失败，退出码 $dump_status"
+        if (( attempt < 3 )); then sleep 30; fi
+    done
+    return 1
+}
 
+log "开始 MongoDB 备份：$run_name，模式 $mode"
+if [[ $mode == databases ]]; then
+    while IFS= read -r -d '' db_name; do
+        if backup_scope database "$db_name"; then
+            ((success_count += 1))
+        else
+            ((failure_count += 1))
+            status=1
+        fi
+    done < "$work_dir/databases"
+elif [[ $mode == instance || $mode == oplog ]]; then
+    if backup_scope instance; then
+        ((success_count += 1))
+    else
+        ((failure_count += 1))
+        status=1
+    fi
+else
+    error "无法准备 MongoDB 备份参数，仍打包已有错误日志"
+    failure_count=1
+    status=1
+fi
 
+if ! printf 'database=%s\nmode=%s\npreparation_failed=%s\nsuccess=%s\nfailed=%s\ndump_status=%s\n' \
+    "$MONGO_DB_R" "$mode" "$preparation_failed" "$success_count" "$failure_count" "$status" > "$run_dir/backup.meta"; then
+    status=1
+fi
+archive="$run_dir.zip"
+if (( status != 0 )); then archive="$run_dir---err---.zip"; fi
+temp_archive="$MONGO_BK_DIR_R/.$run_name.partial.zip"
+log "正在压缩并校验：$archive"
+# 只打包本次目录，凭据文件位于另一个临时目录中，不进入压缩包。
+{
+    (cd -- "$MONGO_BK_DIR_R" && zip -9 -r "$temp_archive" "$run_name") \
+        && unzip -t "$temp_archive"
+} 2>&1 | tee "$work_dir/archive.log" >&2
+archive_status=("${PIPESTATUS[@]}")
+if (( archive_status[0] == 0 && archive_status[1] == 0 )) \
+    && mv -- "$temp_archive" "$archive"; then
+    log "已保存 MongoDB 备份：$archive"
+    if ! rm -rf -- "$run_dir"; then
+        error "归档成功但无法清理本次原目录：$run_dir"
+        status=1
+    fi
+else
+    cp -- "$work_dir/archive.log" "$run_dir/archive.log"
+    error "压缩、校验或归档失败；保留原目录 $run_dir 和临时压缩文件供排查"
+    status=1
+fi
 
+# 失败批次不触发轮换；错误包及未压缩成功的原目录由运维排查后清理。
+if (( status == 0 )); then
+    retained=0
+    while IFS= read -r -d '' backup_path; do
+        backup_tag=${backup_path##*/}
+        [[ $backup_tag != "$prefix"* || $backup_tag == *---err---.zip ]] && continue
+        backup_tag=${backup_tag#"$prefix"}
+        # 兼容旧的分钟时间标识，精确匹配库名，避免删除名称相近的其他库。
+        [[ $backup_tag =~ ^[0-9]{8}-([0-9]{4}|[0-9]{6})(-[[:alnum:]]{8})?\.zip$ ]] || continue
+        ((retained += 1))
+        if (( retained > MONGO_BK_RETAIN_R )); then
+            log "清理 MongoDB 历史正常备份：$backup_path"
+            if ! rm -f -- "$backup_path"; then status=1; fi
+        fi
+    done < <(find "$MONGO_BK_DIR_R" -mindepth 1 -maxdepth 1 -type f -name 'mongo_*.zip' -print0 | sort -zr)
+else
+    error "本次备份存在错误，跳过历史备份清理"
+fi
+log "MongoDB 备份处理结束：准备异常 $preparation_failed，导出正常 $success_count，导出异常 $failure_count，任务退出码 $status"
+exit "$status"
