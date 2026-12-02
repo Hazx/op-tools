@@ -127,40 +127,14 @@ Linux Crontab 定时任务。
 
 ### Redis 数据备份
 
-继续使用 Deployment 内的 cron。定时备份配置 `RUN_CROND=true`、`BK_CROND_MODE=redis`、`BK_CROND_TIME="0 3 * * *"`，并挂载 `/mnt` 或通过 `BK_DIR` 指定目录。立即备份可执行 `/op-tools/start.sh bkredis`。标准输出和错误输出接入容器日志，单次失败不影响后续 cron 调度。
+用于定时备份 Redis。
 
 备份使用 `redis-cli --rdb` 在线拉取标准 RDB，保存节点内全部逻辑 DB、数据类型及原始过期时间，不提供单 DB 筛选。源端需允许认证、复制导出相关命令。`REDIS_CLUSTER=false` 用于单机或主从架构的指定数据节点，不会通过 Sentinel 自动发现主节点；`REDIS_CLUSTER=true` 会通过 `CLUSTER NODES` 获取并逐个备份全部主分片。不同实例请配置独立 `BK_DIR`。
 
-每个节点最多尝试三次，间隔30秒；单节点失败后继续其余节点。导出后检查 RDB 头部、EOF 标记及 CRC64 校验和，并生成对应的 `.sha256` 文件；源端关闭 RDB 校验和时会明确记录警告，仍检查头尾并生成 SHA-256。压缩包校验及归档成功后才清理本次目录，错误包在 `.zip` 前加 `---err---`；压缩失败保留原数据和 `archive.log`。异常任务不触发历史轮换，错误产物由运维排查后手动清理，正常包按 `BK_RETAIN` 保留。
+每个节点最多尝试三次，间隔30秒；单节点失败后继续其余节点。错误包在 `.zip` 前加 `---err---`；压缩失败保留原数据和 `archive.log`。异常任务不触发历史轮换，错误产物由运维排查后手动清理，正常包按 `BK_RETAIN` 保留。
 
 单节点包内包含 `dump.rdb`、`dump.rdb.sha256`、`redis-backup.log`、`backup.meta`；Cluster 包内各主分片存放在 `nodes/<节点ID>/`，同时保留节点清单。Cluster 的各分片快照分别生成，不代表跨分片统一时间点；发现节点异常、槽迁移或槽覆盖不完整时整批标记为错误包。在线导出会产生全量复制和快照开销，需安排合适的备份时段。RDB/压缩校验不能替代实际恢复验证。
 
-RedisShake 使用用户指定的官方 v4.9.0 双架构发布包，在镜像构建时下载解压并安装到 `/usr/local/bin/redis-shake`，可直接执行：
-
-```bash
-redis-shake --version
-redis-shake /path/to/restore.toml
-```
-
-例如将解压后的 RDB 在线导入目标 Redis，配置文件可写为：
-
-```toml
-[rdb_reader]
-filepath = "/mnt/解压目录/dump.rdb"
-
-[redis_writer]
-cluster = false
-address = "目标Redis地址:6379"
-username = ""
-password = ""
-
-[advanced]
-dir = "/tmp/redis-restore"
-log_file = "shake.log"
-rdb_restore_command_behavior = "panic"
-```
-
-上述恢复需要手动执行，备份任务不会写入目标 Redis。目标应使用兼容的 Redis 版本及所需模块；Cluster 恢复需逐个处理分片 RDB，并按目标架构设置 `redis_writer.cluster`。默认遇到已有同名 key 会报错，覆盖策略请按恢复需求明确设置。
 
 ## 打包镜像
 
