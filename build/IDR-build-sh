@@ -62,7 +62,7 @@ apt install -y openssh-server openssh-client
 sleep 6
 
 ## MySQL Client
-apt install -y mysql-client=8.0.46-0ubuntu0.22.04.5
+apt install -y mysql-client=8.0.46-0ubuntu0.22.04.6
 sleep 6
 
 ## TiDB Dumpling
