@@ -1,0 +1,141 @@
+#!/bin/bash
+
+set +x
+set -o pipefail
+if [[ -f /op-tools/env ]]; then
+    source /op-tools/env || exit 1
+fi
+umask 077
+
+tidb_host=${TIDB_ADDR:-localhost}
+tidb_port=${TIDB_PORT:-4000}
+tidb_user=${TIDB_USER:-root}
+database=${TIDB_DB:-_ALL_}
+retain=${BK_RETAIN:-14}
+backup_dir=${BK_DIR:-/mnt}
+
+log() {
+    printf '[%s] %s\n' "$(date +%Y%m%d-%H%M%S)" "$*"
+}
+
+fail() {
+    log "ERROR: $*" >&2
+    exit 1
+}
+
+[[ $retain =~ ^[1-9][0-9]*$ ]] || fail 'BK_RETAIN 必须为正整数'
+if ! [[ $tidb_port =~ ^[1-9][0-9]{0,4}$ ]] || (( tidb_port > 65535 )); then
+    fail 'TIDB_PORT 必须为 1 至 65535 的十进制端口号'
+fi
+
+dump_options=(
+    "--host=$tidb_host" "--port=$tidb_port" "--user=$tidb_user"
+    --consistency=snapshot --filetype=sql --no-views=false --no-sequences=false
+    --dump-empty-database=true --status-addr=
+)
+if [[ $database == _ALL_ ]]; then
+    prefix=tidb__all__
+else
+    case "$database" in
+        */*|*\\*|.|..|*[[:cntrl:]]*) fail 'TIDB_DB 包含非法路径字符' ;;
+    esac
+    case "${database,,}" in
+        mysql|sys|information_schema|performance_schema|metrics_schema|inspection_schema)
+            fail 'TiDB 逻辑备份模式仅支持业务库' ;;
+    esac
+    if [[ $(printf '%s' "$database" | wc -c) -gt 160 ]]; then
+        database_hash=$(printf '%s' "$database" | sha256sum) || fail '无法计算库名摘要'
+        prefix="tidb__dbhash__${database_hash%% *}_"
+    else
+        prefix="tidb_db_${database}_"
+    fi
+    # Dumpling 的 --database 以 CSV 解析，引用后逗号与双引号仍属于同一个库名。
+    csv_database=${database//\"/\"\"}
+    dump_options+=("--database=\"$csv_database\"")
+fi
+
+mkdir -p -- "$backup_dir" || fail "无法创建备份目录：$backup_dir"
+backup_dir=$(cd -- "$backup_dir" && pwd -P) || fail '无法访问备份目录'
+# 同一范围的手动任务和 cron 任务共用锁，避免同时导出或轮换。
+exec 9> "$backup_dir/.${prefix}backup.lock" || fail '无法打开备份锁'
+flock -n 9 || fail "备份范围 $database 已有任务运行或无法获取备份锁"
+
+work_dir=$(mktemp -d "$backup_dir/.tidb-work.XXXXXXXX") || fail '无法创建临时目录'
+trap 'log "TiDB 备份被中断，保留工作目录：$work_dir" >&2; exit 130' INT
+trap 'log "TiDB 备份被终止，保留工作目录：$work_dir" >&2; exit 143' TERM
+date_tag=$(date +%Y%m%d-%H%M%S)-$$-${work_dir##*.}
+dump_log="$work_dir/dumpling.log"
+status=1
+
+for attempt in 1 2 3; do
+    attempt_dir="$work_dir/attempt-$attempt"
+    mkdir -- "$attempt_dir" || fail "无法创建导出目录：$attempt_dir"
+    log "正在导出 TiDB：$database（第 $attempt/3 次）" | tee -a "$dump_log" \
+        || fail "无法写入导出日志：$dump_log"
+    dumpling "${dump_options[@]}" "--output=$attempt_dir/dump" \
+        "--password=${TIDB_PW:-}" 2>&1 | tee -a "$dump_log"
+    pipeline_status=("${PIPESTATUS[@]}")
+    (( pipeline_status[1] == 0 )) || fail "无法写入导出日志：$dump_log"
+    if (( pipeline_status[0] == 0 )) && [[ -s $attempt_dir/dump/metadata ]] && (
+        shopt -s nullglob dotglob
+        for schema in "$attempt_dir"/dump/*-schema-create.sql; do
+            [[ -s $schema ]] && exit 0
+        done
+        exit 1
+    ); then
+        status=0
+        break
+    fi
+    if (( pipeline_status[0] == 0 )); then
+        log 'ERROR: Dumpling 未生成快照元数据或业务库建库文件' | tee -a "$dump_log" >&2 \
+            || fail "无法写入导出日志：$dump_log"
+    else
+        log "ERROR: Dumpling 导出失败，退出码 ${pipeline_status[0]}" | tee -a "$dump_log" >&2 \
+            || fail "无法写入导出日志：$dump_log"
+    fi
+    if (( attempt < 3 )); then
+        sleep 30
+        rm -rf -- "$attempt_dir" || fail "无法清理失败的导出目录：$attempt_dir"
+    fi
+done
+
+stem="$prefix$date_tag"
+if (( status != 0 )); then
+    stem+=---err---
+fi
+if [[ -d $attempt_dir/dump ]]; then
+    mv -- "$attempt_dir/dump" "$work_dir/dump" || fail "无法准备归档：$work_dir"
+fi
+inputs=(dumpling.log)
+if [[ -d $work_dir/dump ]]; then
+    inputs+=(dump)
+fi
+temp_archive="$work_dir/archive.partial.zip"
+archive="$backup_dir/$stem.zip"
+if ! (cd -- "$work_dir" && zip -q -r -9 "$temp_archive" "${inputs[@]}") \
+    || ! unzip -tq "$temp_archive" || ! mv -T -- "$temp_archive" "$archive"; then
+    fail "TiDB 归档失败，保留导出文件、日志及临时压缩包：$work_dir"
+fi
+log "已保存：$archive"
+rm -rf -- "$work_dir" || fail "无法清理工作目录：$work_dir"
+
+if (( status != 0 )); then
+    fail 'TiDB 导出失败，跳过历史备份清理'
+fi
+
+# 只轮换本范围的正常包。匹配完整日期标签，避免把相似库名的包计入历史。
+retained=1
+while IFS= read -r -d '' backup_path; do
+    [[ $backup_path == "$archive" ]] && continue
+    filename=${backup_path##*/}
+    [[ $filename == "$prefix"* ]] || continue
+    backup_tag=${filename#"$prefix"}
+    [[ $backup_tag =~ ^[0-9]{8}-[0-9]{6}-[0-9]+-[A-Za-z0-9]{8}\.zip$ ]] || continue
+    if [[ $retained == "$retain" ]]; then
+        log "清理历史备份：$backup_path"
+        rm -f -- "$backup_path" || status=1
+    else
+        ((retained += 1))
+    fi
+done < <(find "$backup_dir" -maxdepth 1 -type f -name 'tidb_*.zip' -print0 | LC_ALL=C sort -zr)
+exit "$status"

@@ -65,6 +65,31 @@ sleep 6
 apt install -y mysql-client=8.0.46-0ubuntu0.22.04.5
 sleep 6
 
+## TiDB Dumpling
+(
+    dumpling_version=v8.5.8
+    case "$arch" in
+        x86_64|amd64) tiup_arch=amd64 ;;
+        aarch64|arm64) tiup_arch=arm64 ;;
+        *) echo "Dumpling 不支持的架构：$arch" >&2; exit 1 ;;
+    esac
+    tiup_tmp=$(mktemp -d /tmp/optools-tiup.XXXXXXXX)
+    trap 'rm -rf -- "$tiup_tmp"' EXIT
+    export TIUP_HOME="$tiup_tmp/home"
+    tiup_mirror=https://tiup-mirrors.pingcap.com
+    mkdir -p "$TIUP_HOME/bin"
+    curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
+        "${tiup_mirror}/tiup-linux-${tiup_arch}.tar.gz" --output "$tiup_tmp/tiup.tar.gz"
+    tar -xzf "$tiup_tmp/tiup.tar.gz" --no-same-owner -C "$TIUP_HOME/bin" tiup
+    tiup_binary="$TIUP_HOME/bin/tiup"
+    "$tiup_binary" mirror set "$tiup_mirror" --silent
+    # TiUP 使用签名镜像元数据校验 Dumpling 下载包。
+    "$tiup_binary" install "dumpling:$dumpling_version"
+    dumpling_binary=$("$tiup_binary" --binary "dumpling:$dumpling_version")
+    install -D -m 0755 "$dumpling_binary" /usr/local/bin/dumpling
+    /usr/local/bin/dumpling --version
+)
+
 ## MongoDB Client
 pip install pymongo
 mkdir /op-tools/mongodb_init

@@ -1,6 +1,6 @@
 # OP-TOOLS
 
-这是一个用来辅助运维的工具镜像，你可以用它来备份数据库，也可以作为 SSH 跳板。
+这是一个用来辅助运维的工具镜像，你可以用它来备份数据库，也可以作为 SSH 跳板。它支持 MySQL、TiDB、MongoDB、Redis 的备份任务。
 
 - 支持 X86/ARM64 平台
 - 支持 SSH Server/Client
@@ -33,6 +33,11 @@
 - `MYSQL_USER`：MySQL 认证用户（默认 `root`）
 - `MYSQL_PW`：MySQL 认证密码
 - `MYSQL_DB`：MySQL 库名（填 `_ALL_` 则为所有库）
+- `TIDB_ADDR`：TiDB SQL 地址（默认 `localhost`）
+- `TIDB_PORT`：TiDB SQL 端口（默认 `4000`）
+- `TIDB_USER`：TiDB 认证用户（默认 `root`）
+- `TIDB_PW`：TiDB 认证密码（默认空）
+- `TIDB_DB`：TiDB 业务库名（默认 `_ALL_`，备份账号可见的全部业务库）
 - `MONGO_ADDR`：MongoDB 地址
 - `MONGO_PORT`：MongoDB 端口（默认 `27017`）
 - `MONGO_USER`：MongoDB 认证用户（默认 `root`）
@@ -52,7 +57,7 @@
 - `REDIS_BK_TIMEOUT`：每次导出或读取集群清单的超时秒数（默认 `3600`，范围 `1`～`86400`）
 - `BK_RETAIN`：备份保留个数（默认 `14`）
 - `BK_DIR`：备份目录（默认 `/mnt`）
-- `BK_CROND_MODE`：备份计划任务类型（`mysql` / `mongo` / `redis`）
+- `BK_CROND_MODE`：备份计划任务类型（`mysql` / `tidb` / `mongo` / `redis`）
 - `BK_CROND_TIME`：备份计划任务定时配置（同 crontab 的时间部分写法）
 
 
@@ -103,6 +108,19 @@ Linux Crontab 定时任务。
 注意：逐库导出不提供跨库统一时间点；事务快照仅保证 InnoDB 数据一致性，备份时应避免 DDL，非事务表需另行安排锁定或停写。`mysql` 系统库备份主要用于相同兼容版本的恢复，不应直接跨版本覆盖；MySQL 内部数据字典及部分系统日志内容不由 `mysqldump` 完整导出。本方案不包含 binlog 持续归档，也不用于自动初始化 GTID 复制，仍需定期进行实际恢复验证。
 
 
+### TiDB 数据库备份
+
+配置 `TIDB_ADDR`、`TIDB_USER`、`TIDB_PW`，使用 `TIDB_PORT` 和 `TIDB_DB` 指定端口及备份范围。将持久存储挂载到容器 `/mnt`，或通过 `BK_DIR` 指定挂载目录。不同 TiDB 实例使用各自的 `BK_DIR`。
+
+- 手动备份使用 `/op-tools/start.sh bktidb` 作为容器运行命令。
+- 定时备份配置 `RUN_CROND=true`、`BK_CROND_MODE=tidb`、`BK_CROND_TIME="0 2 * * *"`。备份过程和结果写入容器日志。
+
+镜像内置 Dumpling v8.5.8，一次从同一快照导出选定范围内的库表结构、数据、视图和序列。全库模式排除 `mysql` 等系统库，账号和授权的恢复参见 [TiDB BR 快照备份与恢复指南](https://docs.pingcap.com/zh/tidb/stable/br-snapshot-guide/)。备份账号需要目标库表的读取权限，导出视图需要 `SHOW VIEW`。长时间导出时，注意 [Dumpling 对 PD 连通性和 GC 窗口的要求](https://docs.pingcap.com/zh/tidb/stable/dumpling-overview/#手动设置-tidb-gc-时间)。当前 Dumpling 版本通过进程参数接收密码，请限制可查看容器进程的人员。
+
+每次任务最多尝试三次，间隔 30 秒。全库任务生成一个 `tidb__all__*.zip`，单库任务按库名生成独立 ZIP。包中 `dump/` 保存 Dumpling SQL 文件及快照元数据，`dumpling.log` 记录所有尝试。最终失败时，错误包带 `---err---`，保留最后一次导出的可用文件及日志。归档异常时保留 `.tidb-work.*` 工作目录。成功后按本次范围保留 `BK_RETAIN` 份正常备份，默认 14 份。
+
+恢复时，在隔离的目标 TiDB 环境解压正常备份包，将 TiDB Lightning 的 `mydumper.data-source-dir` 指向解压后的 `dump/`，将 `tikv-importer.backend` 设为 `tidb`，填写目标连接信息后运行 `tiup tidb-lightning -config lightning.toml`。导入后检查业务库、表数据和视图。完整操作参见 [Dumpling 和 TiDB Lightning 备份恢复指南](https://docs.pingcap.com/zh/tidb/stable/backup-and-restore-using-dumpling-lightning/)。
+
 ### MongoDB 数据库备份
 
 用于定时备份 MongoDB 数据库。暂仅支持 password 认证方式。
@@ -138,7 +156,7 @@ Linux Crontab 定时任务。
 
 ## 打包镜像
 
-您可以直接使用已经打包好的镜像 `hazx/optools:3.0-r0`，若您有特殊需求也可在修改之后重新执行打包：
+当前镜像标签为 `hazx/optools:3.1-r0`。可按以下步骤构建镜像。
 
 ```
 bash build.sh

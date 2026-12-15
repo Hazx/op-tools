@@ -58,6 +58,20 @@ if [[ ${BK_CROND_MODE} == "mysql" ]] && [[ ${BK_CROND_TIME} ]];then
         "$BK_CROND_TIME" >> /var/spool/cron/crontabs/root
 fi
 
+## TiDB 备份
+tidb_backup_status=0
+if [[ ${1:-} == "bktidb" ]]; then
+    bash /op-tools/bk_tidb.sh
+    tidb_backup_status=$?
+    if [[ $tidb_backup_status -ne 0 ]]; then
+        echo "[$(date +%Y%m%d-%H%M%S)] TiDB 备份存在错误，退出码：$tidb_backup_status；继续初始化容器服务" >&2
+    fi
+fi
+if [[ ${BK_CROND_MODE} == "tidb" ]] && [[ ${BK_CROND_TIME} ]]; then
+    printf '\n%s /bin/bash /op-tools/bk_tidb.sh >> /proc/1/fd/1 2>> /proc/1/fd/2\n' \
+        "$BK_CROND_TIME" >> /var/spool/cron/crontabs/root
+fi
+
 ## MongoDB 备份
 mongo_backup_status=0
 if [[ $1 == "bkmongo" ]];then
@@ -104,6 +118,9 @@ fi
 ## 单次任务时的退出码
 if [[ ${1:-} == "bkmysql" ]]; then
     exit "$mysql_backup_status"
+fi
+if [[ ${1:-} == "bktidb" ]]; then
+    exit "$tidb_backup_status"
 fi
 if [[ ${1:-} == "bkmongo" ]]; then
     exit "$mongo_backup_status"

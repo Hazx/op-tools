@@ -4,7 +4,7 @@ set -o pipefail
 
 docker_path=hazx
 docker_img=optools
-docker_tag=3.0-r0
+docker_tag=3.1-r0
 docker_base=ubuntu:jammy-20240911.1
 
 ## 代理
@@ -23,6 +23,7 @@ cat <<EOF > Dockerfile
 FROM ${docker_base}
 COPY IDR-bk-mongo-sh /op-tools/bk_mongo.sh
 COPY IDR-bk-mysql-sh /op-tools/bk_mysql.sh
+COPY IDR-bk-tidb-sh /op-tools/bk_tidb.sh
 COPY IDR-bk-redis-sh /op-tools/bk_redis.sh
 COPY IDR-build-sh /op-tools/build.sh
 COPY IDR-start-sh /op-tools/start.sh
